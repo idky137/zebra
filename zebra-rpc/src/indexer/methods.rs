@@ -17,8 +17,13 @@ use super::{
     MempoolChangeMessage,
 };
 
-/// The maximum number of messages that can be queued to be streamed to a client.
-const RESPONSE_BUFFER_SIZE: usize = 64;
+///
+/// Must be at least the maximum non-finalized chain length (`MAX_BLOCK_REORG_HEIGHT`, ~99),
+/// because `non_finalized_state_change` bursts the entire non-finalized best chain to each
+/// new subscriber. A smaller value trips the `try_send` "slow consumer" drop on every
+/// subscribe near the tip, which livelocks `TrustedChainSync`. Matches the listener's own
+/// `NON_FINALIZED_STATE_CHANGE_BUFFER_SIZE`.
+const RESPONSE_BUFFER_SIZE: usize = 1_000;
 
 #[tonic::async_trait]
 impl<ReadStateService, Tip> Indexer for IndexerRPC<ReadStateService, Tip>
@@ -114,26 +119,27 @@ where
                 }
             };
 
-            // Notify the client of chain tip changes until the channel is closed
+            // Notify the client of non-finalized state changes until the client disconnects.
+            //
+            // Uses a blocking `send().await` so a slow consumer applies backpressure instead of
+            // having its stream dropped. On initial subscribe the listener bursts the entire
+            // non-finalized best chain (up to `MAX_BLOCK_REORG_HEIGHT`, ~99 blocks), which exceeds
+            // `RESPONSE_BUFFER_SIZE`; the old `try_send` would hit `Full` and drop the stream,
+            // and `TrustedChainSync` would re-subscribe and re-burst forever (a livelock).
+            // Backpressure propagates back into the listener's own buffered channel, which is
+            // sourced from a lossy/coalescing watch, so this cannot stall state commits in zebrad.
             while let Some((hash, block)) = non_finalized_state_change.recv().await {
-                match response_sender.try_send(Ok(BlockAndHash::new(hash, block))) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        span.in_scope(|| {
-                            tracing::info!(
-                                "client disconnected, dropping non_finalized_state_change task"
-                            );
-                        });
-                        return;
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        span.in_scope(|| {
-                            tracing::warn!(
-                                "slow consumer, dropping non_finalized_state_change stream"
-                            );
-                        });
-                        return;
-                    }
+                if response_sender
+                    .send(Ok(BlockAndHash::new(hash, block)))
+                    .await
+                    .is_err()
+                {
+                    span.in_scope(|| {
+                        tracing::info!(
+                            "client disconnected, dropping non_finalized_state_change task"
+                        );
+                    });
+                    return;
                 }
             }
 
